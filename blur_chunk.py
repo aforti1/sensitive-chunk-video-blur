@@ -89,14 +89,37 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--phase-conf-min",
         type=float,
-        default=0.05,
-        help="Minimum phase-correlation peak response to accept a translation estimate.",
+        default=0.15,
+        help=(
+            "Minimum phase-correlation peak response to accept a translation estimate "
+            "when the chunk is mostly off-screen and partial-template validation is "
+            "unreliable on the tiny visible sliver."
+        ),
     )
     p.add_argument(
         "--partial-match-min",
         type=float,
         default=0.70,
-        help="Minimum partial-template match score for the fallback when phase correlation fails.",
+        help=(
+            "Minimum partial-template match score for accepting a propagation step. "
+            "Validated on every step (not just on phase-correlation failure) to catch "
+            "drift from UI-chrome contamination in the phase-correlation ROI."
+        ),
+    )
+    p.add_argument(
+        "--partial-search",
+        type=int,
+        default=32,
+        help="Search window (px) around predicted position for the partial-template validator.",
+    )
+    p.add_argument(
+        "--mostly-offscreen-frac",
+        type=float,
+        default=0.30,
+        help=(
+            "When visible chunk fraction falls below this, treat partial-template match "
+            "as unreliable and fall back to phase correlation alone."
+        ),
     )
     p.add_argument(
         "--back-buffer",
@@ -214,15 +237,21 @@ def prompt_for_missing(args: argparse.Namespace) -> argparse.Namespace:
 # ----------------------------- geometry helpers -------------------------------
 
 
-def is_visible(
-    x: float, y: float, tw: int, th: int, W: int, H: int, min_frac: float
-) -> bool:
+def visible_fraction(x: float, y: float, tw: int, th: int, W: int, H: int) -> float:
     vx0 = max(0, int(round(x)))
     vy0 = max(0, int(round(y)))
     vx1 = min(W, int(round(x)) + tw)
     vy1 = min(H, int(round(y)) + th)
     area = max(0, vx1 - vx0) * max(0, vy1 - vy0)
-    return area >= min_frac * tw * th
+    if tw * th == 0:
+        return 0.0
+    return area / (tw * th)
+
+
+def is_visible(
+    x: float, y: float, tw: int, th: int, W: int, H: int, min_frac: float
+) -> bool:
+    return visible_fraction(x, y, tw, th, W, H) >= min_frac
 
 
 def clip_to_frame(
@@ -397,6 +426,55 @@ def partial_match_score(
 # ----------------------------- pass 2: propagation ----------------------------
 
 
+def _propagate_step(
+    prev_gray: np.ndarray,
+    curr_gray: np.ndarray,
+    x: float,
+    y: float,
+    template_gray: np.ndarray,
+    W: int,
+    H: int,
+    phase_min: float,
+    partial_min: float,
+    partial_search: int,
+    mostly_offscreen_frac: float,
+) -> Optional[tuple[float, float]]:
+    """One propagation step. Returns (new_x, new_y) or None if propagation should stop.
+
+    The validate-every-step design: phase correlation predicts; partial template match
+    validates. Drift from UI-chrome contamination produces high-response-but-wrong shifts
+    that the previous (fallback-only) logic accepted — this catches them.
+    """
+    th, tw = template_gray.shape
+    dx, dy, resp = estimate_translation(prev_gray, curr_gray, x, y, tw, th)
+    nx_phase, ny_phase = x + dx, y + dy
+
+    # Always validate. Search around the phase-corr prediction.
+    score, mx, my = partial_match_score(
+        curr_gray,
+        template_gray,
+        int(round(nx_phase)),
+        int(round(ny_phase)),
+        search=partial_search,
+    )
+
+    if score >= partial_min:
+        # Partial match agrees — snap to it. Self-corrects accumulated drift.
+        return float(mx), float(my)
+
+    # Partial match disagrees. If the chunk should still be substantially visible,
+    # the disagreement means we've drifted: stop.
+    vfrac = visible_fraction(nx_phase, ny_phase, tw, th, W, H)
+    if vfrac >= mostly_offscreen_frac:
+        return None
+
+    # Chunk is mostly off-screen: partial-template match is unreliable on a tiny sliver.
+    # Trust phase correlation only if its response is genuinely strong.
+    if resp >= phase_min:
+        return nx_phase, ny_phase
+    return None
+
+
 def propagate_forward(
     cap: cv2.VideoCapture,
     anchor: Anchor,
@@ -407,6 +485,8 @@ def propagate_forward(
     positions: dict[int, Position],
     phase_min: float,
     partial_min: float,
+    partial_search: int,
+    mostly_offscreen_frac: float,
     min_visible_frac: float,
 ) -> list[tuple[int, float, float]]:
     th, tw = template_gray.shape
@@ -423,23 +503,17 @@ def propagate_forward(
         if not ret:
             break
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        # Hand off to next cluster's anchor if we've reached it.
         existing = positions.get(fidx)
         if existing is not None and existing.source == "anchor":
             break
 
-        dx, dy, resp = estimate_translation(prev_gray, gray, x, y, tw, th)
-        nx, ny = x + dx, y + dy
-        ok = resp >= phase_min
-        if not ok:
-            score, mx, my = partial_match_score(
-                gray, template_gray, int(round(x)), int(round(y))
-            )
-            if score >= partial_min:
-                nx, ny = float(mx), float(my)
-                ok = True
-        if not ok:
-            break  # stop rather than dead-reckon
+        step = _propagate_step(
+            prev_gray, gray, x, y, template_gray, W, H,
+            phase_min, partial_min, partial_search, mostly_offscreen_frac,
+        )
+        if step is None:
+            break
+        nx, ny = step
         if not is_visible(nx, ny, tw, th, W, H, min_visible_frac):
             break
         results.append((fidx, nx, ny))
@@ -459,6 +533,8 @@ def propagate_backward(
     positions: dict[int, Position],
     phase_min: float,
     partial_min: float,
+    partial_search: int,
+    mostly_offscreen_frac: float,
     min_visible_frac: float,
 ) -> list[tuple[int, float, float]]:
     th, tw = template_gray.shape
@@ -474,25 +550,20 @@ def propagate_backward(
         fidx += 1
     if not grays:
         return []
-    # Iterate from the anchor backward through the buffer.
     x, y = float(anchor.x), float(anchor.y)
     results: list[tuple[int, float, float]] = []
     for i in range(len(grays) - 1, 0, -1):
         _, curr_gray = grays[i]
         prev_idx, prev_gray = grays[i - 1]
-        # phaseCorrelate(curr, prev): shift such that prev ≈ curr translated by (dx, dy).
-        dx, dy, resp = estimate_translation(curr_gray, prev_gray, x, y, tw, th)
-        nx, ny = x + dx, y + dy
-        ok = resp >= phase_min
-        if not ok:
-            score, mx, my = partial_match_score(
-                prev_gray, template_gray, int(round(x)), int(round(y))
-            )
-            if score >= partial_min:
-                nx, ny = float(mx), float(my)
-                ok = True
-        if not ok:
+        # Step from curr → prev: pass curr as the "prev" frame and prev as the "curr"
+        # to _propagate_step, because the helper treats arg2 as the destination frame.
+        step = _propagate_step(
+            curr_gray, prev_gray, x, y, template_gray, W, H,
+            phase_min, partial_min, partial_search, mostly_offscreen_frac,
+        )
+        if step is None:
             break
+        nx, ny = step
         if not is_visible(nx, ny, tw, th, W, H, min_visible_frac):
             break
         existing = positions.get(prev_idx)
@@ -820,6 +891,8 @@ def main() -> int:
                 positions,
                 args.phase_conf_min,
                 args.partial_match_min,
+                args.partial_search,
+                args.mostly_offscreen_frac,
                 args.min_visible_frac,
             )
             for f, x, y in results:
@@ -847,6 +920,8 @@ def main() -> int:
                 positions,
                 args.phase_conf_min,
                 args.partial_match_min,
+                args.partial_search,
+                args.mostly_offscreen_frac,
                 args.min_visible_frac,
             )
             for f, x, y in results:
