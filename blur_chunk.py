@@ -53,6 +53,34 @@ class Position:
     source: str  # 'anchor' | 'anchor_gap' | 'prop_fwd' | 'prop_back'
 
 
+@dataclass
+class Chunk:
+    name: str
+    template_gray: np.ndarray
+    anchors: list = None  # list[Anchor]
+    clusters: list = None  # list[list[Anchor]]
+    all_scores: list = None  # list[(frame_idx, score, x, y)]
+    positions: dict = None  # dict[int, Position]
+
+    def __post_init__(self):
+        if self.anchors is None:
+            self.anchors = []
+        if self.clusters is None:
+            self.clusters = []
+        if self.all_scores is None:
+            self.all_scores = []
+        if self.positions is None:
+            self.positions = {}
+
+    @property
+    def tw(self) -> int:
+        return self.template_gray.shape[1]
+
+    @property
+    def th(self) -> int:
+        return self.template_gray.shape[0]
+
+
 # ----------------------------- CLI / prompting --------------------------------
 
 
@@ -62,7 +90,15 @@ def parse_args() -> argparse.Namespace:
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     p.add_argument("--video", help="Path to input video.")
-    p.add_argument("--crop", help="Path to sample crop image of the sensitive chunk.")
+    p.add_argument(
+        "--crop",
+        nargs="+",
+        help=(
+            "One or more sample crop images of sensitive chunks. Each crop runs its own "
+            "independent anchor-and-propagate pipeline; all of their blurs are applied "
+            "to each frame in a single output pass."
+        ),
+    )
     p.add_argument("--output", help="Output video path. Default: <input>_blurred<ext>.")
     p.add_argument(
         "--threshold",
@@ -183,7 +219,17 @@ def prompt_for_missing(args: argparse.Namespace) -> argparse.Namespace:
     if not args.video:
         args.video = _ask("Path to input video: ")
     if not args.crop:
-        args.crop = _ask("Path to sample crop image: ")
+        print("Enter crop image paths (one per line, blank line to finish):")
+        crops: list[str] = []
+        while True:
+            ans = _ask(f"  crop #{len(crops) + 1}: ")
+            if not ans:
+                if not crops:
+                    print("  At least one crop is required.")
+                    continue
+                break
+            crops.append(ans)
+        args.crop = crops
     if not args.output:
         ans = _ask(
             "Output path (blank to use <input>_blurred<ext>): "
@@ -273,9 +319,13 @@ def clip_to_frame(
 # ----------------------------- pass 1: anchors --------------------------------
 
 
-def scan_anchors(
-    video_path: str, template_gray: np.ndarray, threshold: float
-) -> tuple[list[Anchor], list[tuple[int, float, int, int]], int, int, int, float]:
+def scan_anchors_multi(
+    video_path: str, chunks: list[Chunk], threshold: float
+) -> tuple[int, int, int, float]:
+    """Pass 1 for all chunks in a single video read.
+
+    Mutates each chunk in place: fills .anchors and .all_scores. Returns video metadata.
+    """
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
         raise SystemExit(f"Could not open video: {video_path}")
@@ -283,16 +333,16 @@ def scan_anchors(
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
     W = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     H = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    th, tw = template_gray.shape
-    if th > H or tw > W:
-        cap.release()
-        raise SystemExit(
-            f"Sample crop ({tw}x{th}) is larger than the video frame ({W}x{H}). "
-            "The crop must be a sub-region at the same resolution as the recording."
-        )
 
-    anchors: list[Anchor] = []
-    all_scores: list[tuple[int, float, int, int]] = []
+    for c in chunks:
+        if c.th > H or c.tw > W:
+            cap.release()
+            raise SystemExit(
+                f"Sample crop '{c.name}' ({c.tw}x{c.th}) is larger than the video "
+                f"frame ({W}x{H}). The crop must be a sub-region at the same resolution "
+                "as the recording."
+            )
+
     fidx = 0
     report_every = max(1, n_frames // 50) if n_frames > 0 else 100
 
@@ -301,32 +351,34 @@ def scan_anchors(
         if not ret:
             break
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        res = cv2.matchTemplate(gray, template_gray, cv2.TM_CCOEFF_NORMED)
-        _, max_val, _, max_loc = cv2.minMaxLoc(res)
-        all_scores.append((fidx, float(max_val), int(max_loc[0]), int(max_loc[1])))
-        # matchTemplate result indices are always such that the full template fits inside
-        # the frame, so any match here is "fully visible" by construction.
-        if max_val >= threshold:
-            anchors.append(
-                Anchor(
-                    frame_idx=fidx,
-                    x=int(max_loc[0]),
-                    y=int(max_loc[1]),
-                    score=float(max_val),
-                )
+        for c in chunks:
+            res = cv2.matchTemplate(gray, c.template_gray, cv2.TM_CCOEFF_NORMED)
+            _, max_val, _, max_loc = cv2.minMaxLoc(res)
+            c.all_scores.append(
+                (fidx, float(max_val), int(max_loc[0]), int(max_loc[1]))
             )
+            if max_val >= threshold:
+                c.anchors.append(
+                    Anchor(
+                        frame_idx=fidx,
+                        x=int(max_loc[0]),
+                        y=int(max_loc[1]),
+                        score=float(max_val),
+                    )
+                )
         fidx += 1
         if fidx % report_every == 0:
             denom = n_frames if n_frames > 0 else fidx
+            totals = ", ".join(f"{c.name}:{len(c.anchors)}" for c in chunks)
             print(
-                f"  Pass 1: {fidx}/{denom} frames scanned ({len(anchors)} anchors so far)",
+                f"  Pass 1: {fidx}/{denom} frames scanned (anchors so far — {totals})",
                 flush=True,
             )
 
     cap.release()
     if n_frames <= 0:
         n_frames = fidx
-    return anchors, all_scores, n_frames, W, H, fps
+    return n_frames, W, H, fps
 
 
 def form_clusters(
@@ -658,17 +710,14 @@ def apply_gaussian(
 def write_blurred_video(
     video_path: str,
     silent_out_path: str,
-    positions: dict[int, Position],
-    template_gray: np.ndarray,
+    chunks: list[Chunk],
     args: argparse.Namespace,
     n_frames: int,
     fps: float,
     W: int,
     H: int,
     debug_dir: Optional[Path],
-    all_scores: list[tuple[int, float, int, int]],
-) -> int:
-    th, tw = template_gray.shape
+) -> dict[str, int]:
     cap = cv2.VideoCapture(video_path)
     fourcc = cv2.VideoWriter_fourcc(*"mp4v")
     writer = cv2.VideoWriter(silent_out_path, fourcc, fps, (W, H))
@@ -676,47 +725,70 @@ def write_blurred_video(
         cap.release()
         raise SystemExit(f"Could not open VideoWriter for {silent_out_path}")
 
-    blurred_count = 0
+    blurred_counts: dict[str, int] = {c.name: 0 for c in chunks}
     report_every = max(1, n_frames // 50)
-    score_lookup = {s[0]: s[1] for s in all_scores}
+    score_lookups = {c.name: {s[0]: s[1] for s in c.all_scores} for c in chunks}
+    chunk_colors = [
+        (0, 255, 0), (0, 200, 255), (255, 100, 200), (255, 200, 0),
+        (200, 0, 255), (0, 255, 255), (255, 0, 100), (100, 255, 100),
+    ]
 
     fidx = 0
     while True:
         ret, frame = cap.read()
         if not ret:
             break
-        pos = positions.get(fidx)
-        if pos is not None:
-            region = clip_to_frame(pos.x, pos.y, tw, th, W, H, args.padding)
-            if region is not None:
-                if args.method == "pixelate":
-                    apply_pixelate(frame, region, args.block_size)
-                else:
-                    apply_gaussian(frame, region, args.blur_strength)
-                blurred_count += 1
 
-                if (
-                    debug_dir is not None
-                    and fidx % max(1, args.debug_sample_stride) == 0
-                ):
-                    dbg = frame.copy()
-                    x, y, w, h = region
-                    cv2.rectangle(dbg, (x, y), (x + w, y + h), (0, 255, 0), 2)
-                    label = (
-                        f"f{fidx} src={pos.source} "
-                        f"score={score_lookup.get(fidx, float('nan')):.3f}"
-                    )
-                    cv2.putText(
-                        dbg,
-                        label,
-                        (10, 30),
-                        cv2.FONT_HERSHEY_SIMPLEX,
-                        0.7,
-                        (0, 255, 0),
-                        2,
-                        cv2.LINE_AA,
-                    )
-                    cv2.imwrite(str(debug_dir / f"frame_{fidx:06d}.png"), dbg)
+        debug_overlays: list[tuple[int, tuple[int, int, int, int], tuple[int, int, int], str]] = []
+        for ci, c in enumerate(chunks):
+            pos = c.positions.get(fidx)
+            if pos is None:
+                continue
+            region = clip_to_frame(pos.x, pos.y, c.tw, c.th, W, H, args.padding)
+            if region is None:
+                continue
+            if args.method == "pixelate":
+                apply_pixelate(frame, region, args.block_size)
+            else:
+                apply_gaussian(frame, region, args.blur_strength)
+            blurred_counts[c.name] += 1
+            if debug_dir is not None:
+                score = score_lookups[c.name].get(fidx, float("nan"))
+                label = f"{c.name} src={pos.source} score={score:.3f}"
+                debug_overlays.append(
+                    (ci, region, chunk_colors[ci % len(chunk_colors)], label)
+                )
+
+        if (
+            debug_dir is not None
+            and debug_overlays
+            and fidx % max(1, args.debug_sample_stride) == 0
+        ):
+            dbg = frame.copy()
+            for i, (_, region, color, label) in enumerate(debug_overlays):
+                x, y, w, h = region
+                cv2.rectangle(dbg, (x, y), (x + w, y + h), color, 2)
+                cv2.putText(
+                    dbg,
+                    label,
+                    (10, 30 + i * 30),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.7,
+                    color,
+                    2,
+                    cv2.LINE_AA,
+                )
+            cv2.putText(
+                dbg,
+                f"f{fidx}",
+                (10, 30 + len(debug_overlays) * 30),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.6,
+                (255, 255, 255),
+                2,
+                cv2.LINE_AA,
+            )
+            cv2.imwrite(str(debug_dir / f"frame_{fidx:06d}.png"), dbg)
 
         writer.write(frame)
         fidx += 1
@@ -725,7 +797,7 @@ def write_blurred_video(
 
     cap.release()
     writer.release()
-    return blurred_count
+    return blurred_counts
 
 
 # ----------------------------- audio mux --------------------------------------
@@ -801,6 +873,113 @@ def mux_audio(original_path: str, silent_video_path: str, final_out_path: str) -
 # ----------------------------- main -------------------------------------------
 
 
+def process_chunk_pass2(
+    chunk: Chunk,
+    video_path: str,
+    n_frames: int,
+    W: int,
+    H: int,
+    args: argparse.Namespace,
+) -> None:
+    """For one chunk: form clusters, fill anchor positions, run propagation, smooth."""
+    chunk.clusters = form_clusters(
+        chunk.anchors, gap_tol=args.gap_tol, min_size=args.min_cluster
+    )
+    print(
+        f"  [{chunk.name}] Trusted clusters (>= {args.min_cluster} anchors, "
+        f"gap-tol {args.gap_tol}): {len(chunk.clusters)}"
+    )
+    for i, c in enumerate(chunk.clusters):
+        print(
+            f"    cluster {i}: frames {c[0].frame_idx}..{c[-1].frame_idx} "
+            f"({len(c)} anchors, top score {max(a.score for a in c):.3f})"
+        )
+    if not chunk.clusters:
+        print(f"  [{chunk.name}] no trusted clusters; this chunk contributes no blur.")
+        return
+
+    # Phase A+B: anchor positions and in-cluster interpolation.
+    for c in chunk.clusters:
+        for a in c:
+            chunk.positions[a.frame_idx] = Position(
+                x=float(a.x), y=float(a.y), source="anchor"
+            )
+        for i in range(len(c) - 1):
+            a1, a2 = c[i], c[i + 1]
+            if a2.frame_idx - a1.frame_idx > 1:
+                span = a2.frame_idx - a1.frame_idx
+                for f in range(a1.frame_idx + 1, a2.frame_idx):
+                    t = (f - a1.frame_idx) / span
+                    chunk.positions[f] = Position(
+                        x=a1.x * (1 - t) + a2.x * t,
+                        y=a1.y * (1 - t) + a2.y * t,
+                        source="anchor_gap",
+                    )
+
+    # Phase C: forward propagation.
+    cap = cv2.VideoCapture(video_path)
+    fwd_total = 0
+    for c in chunk.clusters:
+        results = propagate_forward(
+            cap, c[-1], chunk.template_gray, W, H, n_frames, chunk.positions,
+            args.phase_conf_min, args.partial_match_min, args.partial_search,
+            args.mostly_offscreen_frac, args.min_visible_frac,
+        )
+        for f, x, y in results:
+            if f not in chunk.positions:
+                chunk.positions[f] = Position(x=x, y=y, source="prop_fwd")
+                fwd_total += 1
+    cap.release()
+
+    # Phase D: backward propagation.
+    cap = cv2.VideoCapture(video_path)
+    bwd_total = 0
+    for c in chunk.clusters:
+        results = propagate_backward(
+            cap, c[0], chunk.template_gray, W, H, args.back_buffer, chunk.positions,
+            args.phase_conf_min, args.partial_match_min, args.partial_search,
+            args.mostly_offscreen_frac, args.min_visible_frac,
+        )
+        for f, x, y in results:
+            if f not in chunk.positions:
+                chunk.positions[f] = Position(x=x, y=y, source="prop_back")
+                bwd_total += 1
+    cap.release()
+
+    gap_total = sum(
+        1 for p in chunk.positions.values() if p.source == "anchor_gap"
+    )
+    print(
+        f"  [{chunk.name}] propagation: {fwd_total} fwd, {bwd_total} bwd, "
+        f"{gap_total} in-cluster gaps"
+    )
+
+    chunk.positions = smooth_positions(chunk.positions, alpha=args.smooth_alpha)
+
+
+def write_debug_csv(chunk: Chunk, debug_dir: Path) -> None:
+    csv_path = debug_dir / f"per_frame_{chunk.name}.csv"
+    with open(csv_path, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(
+            [
+                "frame_idx", "match_score", "match_x", "match_y",
+                "blur_source", "blur_x", "blur_y",
+            ]
+        )
+        for fidx, score, mx, my in chunk.all_scores:
+            pos = chunk.positions.get(fidx)
+            if pos is None:
+                w.writerow([fidx, f"{score:.4f}", mx, my, "", "", ""])
+            else:
+                w.writerow(
+                    [
+                        fidx, f"{score:.4f}", mx, my,
+                        pos.source, f"{pos.x:.2f}", f"{pos.y:.2f}",
+                    ]
+                )
+
+
 def main() -> int:
     args = parse_args()
     args = prompt_for_missing(args)
@@ -808,198 +987,73 @@ def main() -> int:
     if not os.path.isfile(args.video):
         print(f"Input video not found: {args.video}", file=sys.stderr)
         return 1
-    if not os.path.isfile(args.crop):
-        print(f"Sample crop not found: {args.crop}", file=sys.stderr)
-        return 1
+
+    crop_paths = args.crop if isinstance(args.crop, list) else [args.crop]
+    for p in crop_paths:
+        if not os.path.isfile(p):
+            print(f"Sample crop not found: {p}", file=sys.stderr)
+            return 1
 
     debug_dir: Optional[Path] = None
     if args.debug_dir:
         debug_dir = Path(args.debug_dir)
         debug_dir.mkdir(parents=True, exist_ok=True)
 
-    template_bgr = cv2.imread(args.crop, cv2.IMREAD_COLOR)
-    if template_bgr is None:
-        print(f"Could not read crop image: {args.crop}", file=sys.stderr)
-        return 1
-    template_gray = cv2.cvtColor(template_bgr, cv2.COLOR_BGR2GRAY)
+    # Build chunks, deduplicating names if two crops share a stem.
+    seen_names: dict[str, int] = {}
+    chunks: list[Chunk] = []
+    for p in crop_paths:
+        template_bgr = cv2.imread(p, cv2.IMREAD_COLOR)
+        if template_bgr is None:
+            print(f"Could not read crop image: {p}", file=sys.stderr)
+            return 1
+        template_gray = cv2.cvtColor(template_bgr, cv2.COLOR_BGR2GRAY)
+        base = Path(p).stem
+        n = seen_names.get(base, 0)
+        seen_names[base] = n + 1
+        name = base if n == 0 else f"{base}_{n + 1}"
+        chunks.append(Chunk(name=name, template_gray=template_gray))
 
-    # ---- Pass 1 ----
-    print("Pass 1: scanning every frame for high-confidence anchors...")
-    anchors, all_scores, n_frames, W, H, fps = scan_anchors(
-        args.video, template_gray, args.threshold
-    )
     print(
-        f"  Candidate anchors (score >= {args.threshold}): {len(anchors)} / {n_frames} frames"
+        f"Pass 1: scanning every frame for high-confidence anchors "
+        f"across {len(chunks)} chunk(s)..."
     )
-    if all_scores:
-        scores = np.array([s[1] for s in all_scores])
+    n_frames, W, H, fps = scan_anchors_multi(args.video, chunks, args.threshold)
+    for c in chunks:
+        scores = np.array([s[1] for s in c.all_scores]) if c.all_scores else None
         print(
-            f"  Score stats: min={scores.min():.3f} max={scores.max():.3f} "
-            f"mean={scores.mean():.3f} 95th={np.percentile(scores, 95):.3f}"
+            f"  [{c.name}] candidate anchors (>= {args.threshold}): "
+            f"{len(c.anchors)} / {n_frames} frames"
         )
-
-    clusters = form_clusters(anchors, gap_tol=args.gap_tol, min_size=args.min_cluster)
-    print(
-        f"  Trusted clusters (>= {args.min_cluster} anchors, gap-tol {args.gap_tol}): "
-        f"{len(clusters)}"
-    )
-    for i, c in enumerate(clusters):
-        print(
-            f"    cluster {i}: frames {c[0].frame_idx}..{c[-1].frame_idx} "
-            f"({len(c)} anchors, top score {max(a.score for a in c):.3f})"
-        )
-
-    positions: dict[int, Position] = {}
-
-    if not clusters:
-        print(
-            "No trusted anchor clusters — the sensitive chunk was never reliably seen. "
-            "Output will be a re-encode with no blur applied."
-        )
-    else:
-        # ---- Phase A: anchor positions ----
-        for c in clusters:
-            for a in c:
-                positions[a.frame_idx] = Position(
-                    x=float(a.x), y=float(a.y), source="anchor"
-                )
-            # Phase B: linear-interpolate within-cluster gaps.
-            for i in range(len(c) - 1):
-                a1, a2 = c[i], c[i + 1]
-                if a2.frame_idx - a1.frame_idx > 1:
-                    span = a2.frame_idx - a1.frame_idx
-                    for f in range(a1.frame_idx + 1, a2.frame_idx):
-                        t = (f - a1.frame_idx) / span
-                        positions[f] = Position(
-                            x=a1.x * (1 - t) + a2.x * t,
-                            y=a1.y * (1 - t) + a2.y * t,
-                            source="anchor_gap",
-                        )
-
-        # ---- Phase C: forward propagation ----
-        print("Pass 2 (forward): propagating from cluster ends...")
-        cap = cv2.VideoCapture(args.video)
-        fwd_total = 0
-        for c in clusters:
-            results = propagate_forward(
-                cap,
-                c[-1],
-                template_gray,
-                W,
-                H,
-                n_frames,
-                positions,
-                args.phase_conf_min,
-                args.partial_match_min,
-                args.partial_search,
-                args.mostly_offscreen_frac,
-                args.min_visible_frac,
-            )
-            for f, x, y in results:
-                if f not in positions:
-                    positions[f] = Position(x=x, y=y, source="prop_fwd")
-                    fwd_total += 1
+        if scores is not None and len(scores):
             print(
-                f"    from cluster ending at frame {c[-1].frame_idx}: "
-                f"{len(results)} forward frames"
+                f"    score stats: min={scores.min():.3f} max={scores.max():.3f} "
+                f"mean={scores.mean():.3f} 95th={np.percentile(scores, 95):.3f}"
             )
-        cap.release()
 
-        # ---- Phase D: backward propagation ----
-        print("Pass 2 (backward): propagating from cluster starts...")
-        cap = cv2.VideoCapture(args.video)
-        bwd_total = 0
-        for c in clusters:
-            results = propagate_backward(
-                cap,
-                c[0],
-                template_gray,
-                W,
-                H,
-                args.back_buffer,
-                positions,
-                args.phase_conf_min,
-                args.partial_match_min,
-                args.partial_search,
-                args.mostly_offscreen_frac,
-                args.min_visible_frac,
-            )
-            for f, x, y in results:
-                if f not in positions:
-                    positions[f] = Position(x=x, y=y, source="prop_back")
-                    bwd_total += 1
-            print(
-                f"    from cluster starting at frame {c[0].frame_idx}: "
-                f"{len(results)} backward frames"
-            )
-        cap.release()
+    print("Pass 2: clustering and propagating per chunk...")
+    for c in chunks:
+        process_chunk_pass2(c, args.video, n_frames, W, H, args)
 
-        print(
-            f"  Propagation totals: {fwd_total} forward, {bwd_total} backward "
-            f"(plus {sum(1 for p in positions.values() if p.source == 'anchor_gap')} "
-            f"interpolated in-cluster gaps)"
-        )
-
-        positions = smooth_positions(positions, alpha=args.smooth_alpha)
-
-    # ---- Pass 3: write video ----
     print("Pass 3: writing blurred video (silent intermediate)...")
     final_out = args.output
     with tempfile.TemporaryDirectory() as tmp:
         silent = os.path.join(tmp, "silent_" + os.path.basename(final_out))
         if not silent.lower().endswith(".mp4"):
             silent = os.path.splitext(silent)[0] + ".mp4"
-        blurred = write_blurred_video(
-            args.video,
-            silent,
-            positions,
-            template_gray,
-            args,
-            n_frames,
-            fps,
-            W,
-            H,
-            debug_dir,
-            all_scores,
+        blurred_counts = write_blurred_video(
+            args.video, silent, chunks, args, n_frames, fps, W, H, debug_dir,
         )
-        print(f"  Blur applied to {blurred} frames.")
+        for c in chunks:
+            print(f"  [{c.name}] blur applied to {blurred_counts[c.name]} frames.")
 
         print("Muxing audio from the original...")
         mux_audio(args.video, silent, final_out)
 
     if debug_dir is not None:
-        csv_path = debug_dir / "per_frame.csv"
-        with open(csv_path, "w", newline="", encoding="utf-8") as f:
-            w = csv.writer(f)
-            w.writerow(
-                [
-                    "frame_idx",
-                    "match_score",
-                    "match_x",
-                    "match_y",
-                    "blur_source",
-                    "blur_x",
-                    "blur_y",
-                ]
-            )
-            for fidx, score, mx, my in all_scores:
-                pos = positions.get(fidx)
-                if pos is None:
-                    w.writerow([fidx, f"{score:.4f}", mx, my, "", "", ""])
-                else:
-                    w.writerow(
-                        [
-                            fidx,
-                            f"{score:.4f}",
-                            mx,
-                            my,
-                            pos.source,
-                            f"{pos.x:.2f}",
-                            f"{pos.y:.2f}",
-                        ]
-                    )
-        print(f"  Debug CSV: {csv_path}")
-        print(f"  Debug frames: {debug_dir}")
+        for c in chunks:
+            write_debug_csv(c, debug_dir)
+        print(f"  Debug CSVs and annotated frames written to: {debug_dir}")
 
     print(f"\nDone. Output: {final_out}")
     return 0
